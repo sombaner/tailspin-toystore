@@ -1,0 +1,295 @@
+name: "Agent Review Orchestrator"
+
+# Orchestrates the Security Reviewer and System Architecture Reviewer agents.
+#
+#   plan ──┬─► security-review (isolated workflow, read-only) ──┐
+#          └─► architecture-review (isolated workflow, read-only)┴─► publish (fan-in, gate)
+#                                                                    └─► open-agent-prs (audit mode only,
+#                                                                        one branch per agent)
+#
+# Agents never talk to each other. They coordinate through artifacts (report.md + summary.json),
+# and only the controlled fan-in jobs are granted write permissions.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "server/**"
+      - "client/src/**"
+      - "k8s/**"
+      - "infra/**"
+      - "**/Dockerfile*"
+      - ".github/workflows/**"
+      - ".github/actions/**"
+  workflow_dispatch:
+    inputs:
+      open-prs:
+        description: "Run a full-repository audit and open one PR per agent with its report"
+        type: boolean
+        default: true
+
+# Per-workflow, per-ref concurrency: a new push to the same PR cancels the outdated orchestration,
+# while other workflows (CI, deploys) and other branches keep running in parallel.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Default to no permissions; each job requests only what it needs.
+permissions: {}
+
+jobs:
+  plan:
+    name: Plan agent fan-out
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      run-security: ${{ steps.route.outputs.run-security }}
+      run-architecture: ${{ steps.route.outputs.run-architecture }}
+      mode: ${{ steps.route.outputs.mode }}
+      base-sha: ${{ steps.route.outputs.base-sha }}
+      head-sha: ${{ steps.route.outputs.head-sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Route changes to agents by path ownership
+        id: route
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          IS_FORK: ${{ github.event.pull_request.head.repo.fork || false }}
+          IS_DRAFT: ${{ github.event.pull_request.draft || false }}
+          HAS_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          echo "head-sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+          if [ "$HAS_TOKEN" != "true" ]; then
+            echo "::notice title=Agents skipped::COPILOT_GITHUB_TOKEN secret is not configured."
+            echo "run-security=false" >> "$GITHUB_OUTPUT"; echo "run-architecture=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Untrusted fork PRs and drafts do not get agent runs (no secrets, no noise).
+          if [ "$IS_FORK" = "true" ] || [ "$IS_DRAFT" = "true" ]; then
+            echo "::notice title=Agents skipped::Fork or draft pull request."
+            echo "run-security=false" >> "$GITHUB_OUTPUT"; echo "run-architecture=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "mode=audit" >> "$GITHUB_OUTPUT"
+            echo "base-sha=" >> "$GITHUB_OUTPUT"
+            echo "run-security=true" >> "$GITHUB_OUTPUT"; echo "run-architecture=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "mode=pr" >> "$GITHUB_OUTPUT"
+          echo "base-sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          changed=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
+
+          # Security agent: application code, containers, manifests, IaC and pipelines.
+          if echo "$changed" | grep -qE '^(server/|client/src/|k8s/|infra/|\.github/(workflows|actions)/)|Dockerfile'; then
+            echo "run-security=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run-security=false" >> "$GITHUB_OUTPUT"
+          fi
+          # Architecture agent: structural changes only (topology, infra, deploy, app wiring, models).
+          if echo "$changed" | grep -qE '^(k8s/|infra/|server/(app\.py|models/|utils/)|client/src/middleware\.ts)|Dockerfile|docker-compose'; then
+            echo "run-architecture=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run-architecture=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ---- Fan-out: two dedicated, isolated agent workflows that run in parallel ----
+  security-review:
+    name: Security agent
+    needs: plan
+    if: needs.plan.outputs.run-security == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/agent-security-review.yml
+    with:
+      base-sha: ${{ needs.plan.outputs.base-sha }}
+      head-sha: ${{ needs.plan.outputs.head-sha }}
+      mode: ${{ needs.plan.outputs.mode }}
+    secrets:
+      COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+
+  architecture-review:
+    name: Architecture agent
+    needs: plan
+    if: needs.plan.outputs.run-architecture == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/agent-architecture-review.yml
+    with:
+      base-sha: ${{ needs.plan.outputs.base-sha }}
+      head-sha: ${{ needs.plan.outputs.head-sha }}
+      mode: ${{ needs.plan.outputs.mode }}
+    secrets:
+      COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+
+  # ---- Fan-in: the only job allowed to write to the PR; it applies a controlled output ----
+  publish:
+    name: Publish results and gate
+    needs: [plan, security-review, architecture-review]
+    if: ${{ !cancelled() && (needs.plan.outputs.run-security == 'true' || needs.plan.outputs.run-architecture == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    # Serialize publishing per ref so two orchestrations never race on the same PR comment.
+    concurrency:
+      group: agent-publish-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - name: Download agent artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: agent-*-review
+          path: agent-results
+
+      - name: Merge agent outputs
+        id: merge
+        run: |
+          set -euo pipefail
+          {
+            echo "<!-- agent-review-orchestrator -->"
+            echo "## 🤖 Agent review orchestration"
+            echo ""
+            echo "| Agent | Status | Critical | High | Medium | Low | Summary |"
+            echo "|---|---|---|---|---|---|---|"
+          } > comment.md
+
+          critical_security=0
+          for dir in agent-results/*/; do
+            [ -f "$dir/summary.json" ] || continue
+            jq -r '"| \(.agent) | \(.status) | \(.critical) | \(.high) | \(.medium // 0) | \(.low // 0) | \(.headline | gsub("\\|"; "/")) |"' "$dir/summary.json" >> comment.md
+            if [ "$(basename "$dir")" = "agent-security-review" ]; then
+              critical_security=$(jq -r '.critical' "$dir/summary.json")
+            fi
+          done
+
+          for dir in agent-results/*/; do
+            [ -f "$dir/report.md" ] || continue
+            {
+              echo ""
+              echo "<details><summary>$(basename "$dir") report</summary>"
+              echo ""
+              # Keep the comment well under GitHub's 65k character limit.
+              head -c 28000 "$dir/report.md"
+              echo ""
+              echo "</details>"
+            } >> comment.md
+          done
+
+          echo ""  >> comment.md
+          echo "_Full reports, agent logs and structured summaries are attached to [this workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})._" >> comment.md
+          echo "critical-security=$critical_security" >> "$GITHUB_OUTPUT"
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upsert PR comment (controlled output)
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync('comment.md', 'utf8');
+            const marker = '<!-- agent-review-orchestrator -->';
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
+      - name: Merge gate on critical security findings
+        if: steps.merge.outputs.critical-security != '0'
+        run: |
+          echo "::error title=Critical security findings::The security agent reported ${{ steps.merge.outputs.critical-security }} critical finding(s)."
+          exit 1
+
+  # ---- Branch isolation: each agent's audit report lands on its own agent/<role>/<ticket> branch ----
+  open-agent-prs:
+    name: Open ${{ matrix.agent }} agent PR
+    needs: [plan, publish]
+    if: ${{ !cancelled() && needs.plan.outputs.mode == 'audit' && inputs.open-prs }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - agent: security
+            artifact: agent-security-review
+            target: docs/code-review
+          - agent: architecture
+            artifact: agent-architecture-review
+            target: docs/architecture/reviews
+    # Per-agent branch lock: two audits never push to the same agent branch concurrently.
+    concurrency:
+      group: agent-branch-${{ matrix.agent }}
+      cancel-in-progress: false
+    env:
+      AGENT_BRANCH: agent/${{ matrix.agent }}/audit-${{ github.run_id }}
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@v4
+
+      - name: Download ${{ matrix.agent }} report
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: agent-result
+
+      - name: Commit report to dedicated agent branch and open PR
+        if: steps.download.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AGENT: ${{ matrix.agent }}
+          TARGET_DIR: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          status=$(jq -r '.status' agent-result/summary.json)
+          if [ "$status" = "error" ]; then
+            echo "::warning::$AGENT agent produced no usable report; skipping PR."
+            exit 0
+          fi
+
+          date=$(date -u +%Y-%m-%d)
+          mkdir -p "$TARGET_DIR"
+          dest="$TARGET_DIR/$date-$AGENT-agent-audit.md"
+          cp agent-result/report.md "$dest"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$AGENT_BRANCH"
+          git add "$dest"
+          git commit -m "docs($AGENT): agent audit report $date" -m "Generated by the $AGENT review agent in run ${{ github.run_id }}."
+          git push origin "$AGENT_BRANCH"
+
+          gh pr create \
+            --base "${{ github.event.repository.default_branch }}" \
+            --head "$AGENT_BRANCH" \
+            --title "[agent/$AGENT] Audit report $date" \
+            --body "$(printf 'Automated **%s** agent audit report.\n\n- Status: `%s`\n- Run: %s/%s/actions/runs/%s\n\nThis PR only adds a report under `%s`; a human reviewer must approve before merge.' \
+              "$AGENT" "$status" "${{ github.server_url }}" "${{ github.repository }}" "${{ github.run_id }}" "$TARGET_DIR")"
+
+      - name: Notify on failure
+        if: failure()
+        run: echo "::error title=Agent PR failed::Could not open the ${{ matrix.agent }} agent PR. The report is still available as an artifact on this run."

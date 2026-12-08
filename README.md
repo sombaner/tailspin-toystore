@@ -20,6 +20,8 @@ See the [deployment guide](./docs/deployment-guide.md) for detailed instructions
 
 **Troubleshooting**: If you encounter Terraform backend authentication errors, see [docs/terraform-backend-fix.md](./docs/terraform-backend-fix.md).
 
+**Agent reviews**: Security and architecture review agents run in isolated, orchestrated workflows on pull requests. See [docs/agent-orchestration.md](./docs/agent-orchestration.md).
+
 ### Architecture
 
 - **Infrastructure**: Azure AKS (Automatic mode), Azure Container Registry, Virtual Network, Log Analytics

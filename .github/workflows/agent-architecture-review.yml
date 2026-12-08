@@ -1,0 +1,92 @@
+name: "Agent: Architecture Review"
+
+# Dedicated, isolated workflow for the "SE: System Architecture Reviewer" agent.
+# - Called by agent-review-orchestrator.yml (fan-out) or run manually.
+# - Read-only: the agent can only read the checkout and emit an artifact.
+# - ADRs and comments are published by controlled jobs, never by the agent itself.
+on:
+  workflow_call:
+    inputs:
+      base-sha:
+        description: Base commit of the change under review (empty for a full-repository audit).
+        required: false
+        type: string
+        default: ""
+      head-sha:
+        description: Head commit to review.
+        required: true
+        type: string
+      mode:
+        description: "pr = review only the diff, audit = review the whole repository."
+        required: false
+        type: string
+        default: pr
+    secrets:
+      COPILOT_GITHUB_TOKEN:
+        required: true
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Review scope"
+        type: choice
+        options: [audit, pr]
+        default: audit
+
+# Least privilege: the agent job never needs write access.
+permissions:
+  contents: read
+
+jobs:
+  architecture-review:
+    name: Architecture review agent
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    # One architecture-agent run per ref at a time; distinct from the security agent's group.
+    concurrency:
+      group: agent-architecture-review-${{ github.ref }}
+      cancel-in-progress: true
+    env:
+      HEAD_SHA: ${{ inputs.head-sha || github.sha }}
+      BASE_SHA: ${{ inputs.base-sha }}
+      REVIEW_MODE: ${{ inputs.mode || 'audit' }}
+    steps:
+      - name: Checkout (read-only, no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build review scope
+        id: scope
+        run: |
+          if [ "$REVIEW_MODE" = "pr" ] && [ -n "$BASE_SHA" ]; then
+            files=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" | head -200 | tr '\n' ' ')
+            echo "scope=the changes between $BASE_SHA and $HEAD_SHA (run \`git diff $BASE_SHA $HEAD_SHA\`). Changed files: $files" >> "$GITHUB_OUTPUT"
+          else
+            echo "scope=the overall system architecture: server/, client/src/middleware.ts, k8s/, infra/, Dockerfiles and .github/workflows/" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run architecture reviewer (isolated)
+        uses: ./.github/actions/run-review-agent
+        with:
+          agent: se-system-architecture-reviewer
+          artifact-name: agent-architecture-review
+          copilot-token: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+          # Narrow network allow-list: Well-Architected guidance only.
+          allowed-urls: "https://learn.microsoft.com"
+          prompt: |
+            Perform a system architecture review of ${{ steps.scope.outputs.scope }}.
+            Apply your context analysis and the 2-3 most relevant Well-Architected pillars, plus the
+            Tailspin Toys architecture tensions (SQLite on AKS, proxy pattern, stateful backend,
+            Terraform/AKS coupling, CI/CD safety).
+            For every finding include: severity (critical/high/medium/low), affected component, impact, and recommendation.
+            If a decision warrants an ADR, include the full ADR text in a section named "Proposed ADRs"
+            in report.md instead of writing files under docs/.
+            Stay strictly within the architecture domain; detailed vulnerability findings belong to the security agent.
+
+      - name: Notify on failure
+        if: failure()
+        run: echo "::error title=Architecture agent failed::The isolated architecture review run failed. Inspect the job log and the agent-architecture-review artifact."

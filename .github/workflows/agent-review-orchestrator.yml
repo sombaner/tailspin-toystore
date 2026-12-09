@@ -13,14 +13,6 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "server/**"
-      - "client/src/**"
-      - "k8s/**"
-      - "infra/**"
-      - "**/Dockerfile*"
-      - ".github/workflows/**"
-      - ".github/actions/**"
   workflow_dispatch:
     inputs:
       open-prs:

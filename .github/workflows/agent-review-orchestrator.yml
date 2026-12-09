@@ -164,14 +164,15 @@ jobs:
             echo "|---|---|---|---|---|---|---|"
           } > comment.md
 
+          agents_ok=true
           for check in \
             "security:${{ needs.plan.outputs.run-security }}:${{ needs.security-review.result }}" \
             "architecture:${{ needs.plan.outputs.run-architecture }}:${{ needs.architecture-review.result }}"; do
             IFS=: read -r agent enabled result <<< "$check"
             [ "$enabled" = "true" ] || continue
             if [ "$result" != "success" ] || ! jq -e '.status == "pass" or .status == "warn" or .status == "fail"' "agent-results/agent-$agent-review/summary.json" >/dev/null 2>&1; then
-              echo "::error::$agent review failed or has no usable summary."
-              exit 1
+              echo "::error::$agent review failed or has no usable summary (see agent.log in the agent-$agent-review artifact)."
+              agents_ok=false
             fi
           done
           critical_security=0
@@ -200,6 +201,8 @@ jobs:
           echo "_Full reports, agent logs and structured summaries are attached to [this workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})._" >> comment.md
           echo "critical-security=$critical_security" >> "$GITHUB_OUTPUT"
           cat comment.md >> "$GITHUB_STEP_SUMMARY"
+          # Fail only after the results table is in the job summary, so the failure is diagnosable.
+          [ "$agents_ok" = "true" ] || exit 1
 
       - name: Upsert PR comment (controlled output)
         if: github.event_name == 'pull_request'

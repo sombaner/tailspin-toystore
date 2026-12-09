@@ -162,6 +162,12 @@ Solution: Read replicas + caching + connection pooling
 - Compliance/regulatory implications unclear
 - Business vs technical tradeoffs needed
 
+### Orchestrated (CI) Execution
+When run by `.github/workflows/agent-review-orchestrator.yml`, you execute in an isolated, read-only job:
+- Do NOT write ADRs under `docs/`; put proposed ADRs in a "Proposed ADRs" section of `report.md` and write `summary.json`, both to the output directory given in the prompt.
+- The orchestrator publishes your report (PR comment, or a PR from `agent/architecture/<ticket>`); humans approve any ADR.
+- Stay in the architecture domain; detailed vulnerability findings belong to the Security Reviewer running in parallel.
+
 ## Tailspin Toys Architecture Context
 
 This repo is a crowdfunding platform for games, also used as a workshop/demo:

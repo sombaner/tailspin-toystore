@@ -158,6 +158,12 @@ for attempt in range(3):
 [code examples]
 ```
 
+### Orchestrated (CI) Execution
+When run by `.github/workflows/agent-review-orchestrator.yml`, you execute in an isolated, read-only job:
+- Do NOT write under `docs/`; write only `report.md` and `summary.json` to the output directory given in the prompt.
+- The orchestrator publishes your report (PR comment, or a PR from `agent/security/<ticket>`) and gates merges on critical findings.
+- Stay in the security domain; architecture concerns belong to the System Architecture Reviewer running in parallel.
+
 ## Tailspin Toys Project-Specific Checks
 
 This repo is a Flask + Astro/Svelte crowdfunding platform deployed on Azure AKS.

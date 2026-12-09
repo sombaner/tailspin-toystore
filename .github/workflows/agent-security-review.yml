@@ -1,0 +1,92 @@
+name: "Agent: Security Review"
+
+# Dedicated, isolated workflow for the "SE: Security Reviewer" agent.
+# - Called by agent-review-orchestrator.yml (fan-out) or run manually.
+# - Read-only: the agent can only read the checkout and emit an artifact.
+# - Publishing results (PR comments, branches) happens elsewhere, in controlled jobs.
+on:
+  workflow_call:
+    inputs:
+      base-sha:
+        description: Base commit of the change under review (empty for a full-repository audit).
+        required: false
+        type: string
+        default: ""
+      head-sha:
+        description: Head commit to review.
+        required: true
+        type: string
+      mode:
+        description: "pr = review only the diff, audit = review the whole repository."
+        required: false
+        type: string
+        default: pr
+    secrets:
+      COPILOT_GITHUB_TOKEN:
+        required: true
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Review scope"
+        type: choice
+        options: [audit, pr]
+        default: audit
+
+# Least privilege: the agent job never needs write access.
+permissions:
+  contents: read
+
+jobs:
+  security-review:
+    name: Security review agent
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    # One security-agent run per ref at a time; newer runs supersede older ones.
+    # Distinct group name so it never blocks the architecture agent running in parallel.
+    concurrency:
+      group: agent-security-review-${{ github.ref }}
+      cancel-in-progress: true
+    env:
+      HEAD_SHA: ${{ inputs.head-sha || github.sha }}
+      BASE_SHA: ${{ inputs.base-sha }}
+      REVIEW_MODE: ${{ inputs.mode || 'audit' }}
+    steps:
+      - name: Checkout (read-only, no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          fetch-depth: 0
+          # Prevents the agent from reusing the job token for git push.
+          persist-credentials: false
+
+      - name: Build review scope
+        id: scope
+        run: |
+          if [ "$REVIEW_MODE" = "pr" ] && [ -n "$BASE_SHA" ]; then
+            files=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" | head -200 | tr '\n' ' ')
+            echo "scope=the changes between $BASE_SHA and $HEAD_SHA (run \`git diff $BASE_SHA $HEAD_SHA\`). Changed files: $files" >> "$GITHUB_OUTPUT"
+          else
+            echo "scope=the entire repository with emphasis on server/, client/src/, k8s/, infra/, Dockerfiles and .github/workflows/" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run security reviewer (isolated)
+        uses: ./.github/actions/run-review-agent
+        with:
+          agent: se-security-reviewer
+          artifact-name: agent-security-review
+          copilot-token: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+          # No network allow-list: the security agent works offline on the checkout only.
+          allowed-urls: ""
+          prompt: |
+            Perform a security review of ${{ steps.scope.outputs.scope }}.
+            Apply your targeted review plan (OWASP Top 10, Zero Trust, LLM/agent security where relevant)
+            and the Tailspin Toys project-specific checks. Include GitHub Actions workflow hardening
+            (permissions, secret handling, untrusted input) when workflows are in scope.
+            For every finding include: severity (critical/high/medium/low), file:line, impact, and a concrete fix.
+            Stay strictly within the security domain; architecture concerns belong to another agent.
+
+      - name: Notify on failure
+        if: failure()
+        run: echo "::error title=Security agent failed::The isolated security review run failed. Inspect the job log and the agent-security-review artifact."

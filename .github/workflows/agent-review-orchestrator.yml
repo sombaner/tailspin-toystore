@@ -164,6 +164,16 @@ jobs:
             echo "|---|---|---|---|---|---|---|"
           } > comment.md
 
+          for check in \
+            "security:${{ needs.plan.outputs.run-security }}:${{ needs.security-review.result }}" \
+            "architecture:${{ needs.plan.outputs.run-architecture }}:${{ needs.architecture-review.result }}"; do
+            IFS=: read -r agent enabled result <<< "$check"
+            [ "$enabled" = "true" ] || continue
+            if [ "$result" != "success" ] || ! jq -e '.status == "pass" or .status == "warn" or .status == "fail"' "agent-results/agent-$agent-review/summary.json" >/dev/null 2>&1; then
+              echo "::error::$agent review failed or has no usable summary."
+              exit 1
+            fi
+          done
           critical_security=0
           for dir in agent-results/*/; do
             [ -f "$dir/summary.json" ] || continue

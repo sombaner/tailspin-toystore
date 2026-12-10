@@ -1,14 +1,25 @@
 name: "Agent Review Orchestrator"
+# Attributable run title: who/what triggered the orchestration.
+run-name: >-
+  [agent: orchestrator] ${{ github.event_name == 'pull_request' && format('PR #{0} review', github.event.pull_request.number) || 'repository audit' }}
+  by @${{ github.triggering_actor }}
 
 # Orchestrates the Security Reviewer and System Architecture Reviewer agents.
 #
 #   plan ──┬─► security-review (isolated workflow, read-only) ──┐
-#          └─► architecture-review (isolated workflow, read-only)┴─► publish (fan-in, gate)
+#          └─► architecture-review (isolated workflow, read-only)┴─► publish (fan-in, evidence, handoff, gate)
 #                                                                    └─► open-agent-prs (audit mode only,
 #                                                                        one branch per agent)
 #
 # Agents never talk to each other. They coordinate through artifacts (report.md + summary.json),
 # and only the controlled fan-in jobs are granted write permissions.
+#
+# Observability: every step leaves a durable trace in GitHub —
+#   - plan.json (routing decisions)            -> artifact agent-orchestration-plan
+#   - per-agent provenance + report + log      -> artifacts agent-<role>-review
+#   - orchestration.json (results, gate, owner) -> artifact agent-orchestration-evidence
+#   - PR comment / agent PRs with Objective, Plan, Evidence, Decisions and handoffs, Risks and rollback
+#   - attribution via "[agent: <role>]" titles and "agent: <role>" labels
 on:
   pull_request:
     branches: [main]
@@ -28,6 +39,10 @@ concurrency:
 
 # Default to no permissions; each job requests only what it needs.
 permissions: {}
+
+env:
+  # Evidence retention: orchestration decisions are kept longer than raw agent output for audits.
+  EVIDENCE_RETENTION_DAYS: "90"
 
 jobs:
   plan:
@@ -60,47 +75,85 @@ jobs:
           HAS_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN != '' }}
         run: |
           set -euo pipefail
-          echo "head-sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          mkdir -p evidence
+          mode="audit"
+          base=""
+          run_security=false
+          run_architecture=false
+          security_reason=""
+          architecture_reason=""
+          changed=""
 
           if [ "$HAS_TOKEN" != "true" ]; then
             echo "::notice title=Agents skipped::COPILOT_GITHUB_TOKEN secret is not configured."
-            { echo "run-security=false"; echo "run-architecture=false"; } >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # Untrusted fork PRs and drafts do not get agent runs (no secrets, no noise).
-          if [ "$IS_FORK" = "true" ] || [ "$IS_DRAFT" = "true" ]; then
+            security_reason="COPILOT_GITHUB_TOKEN secret is not configured"
+            architecture_reason="$security_reason"
+          elif [ "$IS_FORK" = "true" ] || [ "$IS_DRAFT" = "true" ]; then
+            # Untrusted fork PRs and drafts do not get agent runs (no secrets, no noise).
             echo "::notice title=Agents skipped::Fork or draft pull request."
-            { echo "run-security=false"; echo "run-architecture=false"; } >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            {
-              echo "mode=audit"
-              echo "base-sha="
-              echo "run-security=true"
-              echo "run-architecture=true"
-            } >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          changed=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
-          run_security=false
-          run_architecture=false
-          # Security agent: application code, containers, manifests, IaC and pipelines.
-          if echo "$changed" | grep -qE '^(server/|client/src/|k8s/|infra/|\.github/(workflows|actions)/)|Dockerfile'; then
+            mode="pr"
+            security_reason="fork or draft pull request"
+            architecture_reason="$security_reason"
+          elif [ "$EVENT_NAME" != "pull_request" ]; then
             run_security=true
-          fi
-          # Architecture agent: structural changes only (topology, infra, deploy, app wiring, models).
-          if echo "$changed" | grep -qE '^(k8s/|infra/|server/(app\.py|models/|utils/)|client/src/middleware\.ts)|Dockerfile|docker-compose'; then
             run_architecture=true
+            security_reason="full-repository audit"
+            architecture_reason="full-repository audit"
+          else
+            mode="pr"
+            base="$BASE_SHA"
+            changed=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
+            # Security agent: application code, containers, manifests, IaC and pipelines.
+            if echo "$changed" | grep -qE '^(server/|client/src/|k8s/|infra/|\.github/(workflows|actions)/)|Dockerfile'; then
+              run_security=true
+              security_reason="changes touch application code, containers, manifests, IaC or pipelines"
+            else
+              security_reason="no security-owned paths changed"
+            fi
+            # Architecture agent: structural changes only (topology, infra, deploy, app wiring, models).
+            if echo "$changed" | grep -qE '^(k8s/|infra/|server/(app\.py|models/|utils/)|client/src/middleware\.ts)|Dockerfile|docker-compose'; then
+              run_architecture=true
+              architecture_reason="changes touch topology, infrastructure, deployment, app wiring or models"
+            else
+              architecture_reason="no structural paths changed"
+            fi
           fi
+
           {
-            echo "mode=pr"
-            echo "base-sha=$BASE_SHA"
+            echo "mode=$mode"
+            echo "base-sha=$base"
+            echo "head-sha=$HEAD_SHA"
             echo "run-security=$run_security"
             echo "run-architecture=$run_architecture"
           } >> "$GITHUB_OUTPUT"
+
+          # Evidence: the routing decision and why each agent was (not) dispatched.
+          jq -n \
+            --arg mode "$mode" --arg base "$base" --arg head "$HEAD_SHA" \
+            --arg changed "$changed" \
+            --argjson runSecurity "$run_security" --arg securityReason "$security_reason" \
+            --argjson runArchitecture "$run_architecture" --arg architectureReason "$architecture_reason" \
+            '{schema: "tailspin.agent-plan/v1",
+              event: env.GITHUB_EVENT_NAME, actor: env.GITHUB_TRIGGERING_ACTOR,
+              mode: $mode, baseSha: $base, headSha: $head,
+              changedFiles: ($changed | split("\n") | map(select(length > 0))),
+              routing: [
+                {agent: "security", dispatched: $runSecurity, reason: $securityReason},
+                {agent: "architecture", dispatched: $runArchitecture, reason: $architectureReason}
+              ]}' > evidence/plan.json
+          {
+            echo "### Plan"
+            echo "| Agent | Dispatched | Reason |"
+            echo "|---|---|---|"
+            jq -r '.routing[] | "| \(.agent) | \(.dispatched) | \(.reason) |"' evidence/plan.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload plan evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-orchestration-plan
+          path: evidence/plan.json
+          retention-days: ${{ env.EVIDENCE_RETENTION_DAYS }}
 
   # ---- Fan-out: two dedicated, isolated agent workflows that run in parallel ----
   security-review:
@@ -140,11 +193,20 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      # Also covers labels on pull requests.
       pull-requests: write
     # Serialize publishing per ref so two orchestrations never race on the same PR comment.
     concurrency:
       group: agent-publish-${{ github.ref }}
       cancel-in-progress: false
+    env:
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+      MODE: ${{ needs.plan.outputs.mode }}
+      BASE_SHA: ${{ needs.plan.outputs.base-sha }}
+      HEAD_SHA: ${{ needs.plan.outputs.head-sha }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+      FALLBACK_OWNER: ${{ github.repository_owner }}
     steps:
       - name: Download agent artifacts
         uses: actions/download-artifact@v4
@@ -152,37 +214,167 @@ jobs:
           pattern: agent-*-review
           path: agent-results
 
-      - name: Merge agent outputs
-        id: merge
+      - name: Download plan evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: agent-orchestration-plan
+          path: evidence
+
+      - name: Merge agent outputs and decide gate
+        id: decide
+        env:
+          SECURITY_ENABLED: ${{ needs.plan.outputs.run-security }}
+          SECURITY_RESULT: ${{ needs.security-review.result }}
+          SECURITY_OWNER: ${{ needs.security-review.outputs.owner }}
+          SECURITY_ARTIFACT_URL: ${{ needs.security-review.outputs.artifact-url }}
+          ARCHITECTURE_ENABLED: ${{ needs.plan.outputs.run-architecture }}
+          ARCHITECTURE_RESULT: ${{ needs.architecture-review.result }}
+          ARCHITECTURE_OWNER: ${{ needs.architecture-review.outputs.owner }}
+          ARCHITECTURE_ARTIFACT_URL: ${{ needs.architecture-review.outputs.artifact-url }}
         run: |
           set -euo pipefail
+          agents='[]'
+          agents_ok=true
+          failed_owners=""
+          for agent in security architecture; do
+            prefix=$(echo "$agent" | tr '[:lower:]' '[:upper:]')
+            enabled_var="${prefix}_ENABLED"; result_var="${prefix}_RESULT"
+            owner_var="${prefix}_OWNER"; url_var="${prefix}_ARTIFACT_URL"
+            enabled="${!enabled_var}"; result="${!result_var}"
+            owner="${!owner_var:-$FALLBACK_OWNER}"; url="${!url_var}"
+            dir="agent-results/agent-$agent-review"
+            summary='{"status":"skipped","critical":0,"high":0,"medium":0,"low":0,"headline":"Not dispatched by the plan."}'
+            if [ "$enabled" = "true" ]; then
+              if [ "$result" = "success" ] && jq -e '.status|IN("pass","warn","fail")' "$dir/summary.json" >/dev/null 2>&1; then
+                summary=$(jq -c . "$dir/summary.json")
+              else
+                echo "::error::$agent review failed or has no usable summary (see agent.log in the agent-$agent-review artifact)."
+                agents_ok=false
+                failed_owners="$failed_owners @$owner"
+                summary=$(jq -c '. + {status: "error"}' "$dir/summary.json" 2>/dev/null \
+                  || echo '{"status":"error","critical":0,"high":0,"medium":0,"low":0,"headline":"Agent job did not complete."}')
+              fi
+            fi
+            provenance='null'
+            [ -f "$dir/provenance.json" ] && provenance=$(jq -c '{agent, execution: {runAttempt: .execution.runAttempt, durationSeconds: .execution.durationSeconds, exitCode: .execution.exitCode}, inputs}' "$dir/provenance.json")
+            report_sha=""
+            [ -f "$dir/report.md" ] && report_sha=$(sha256sum "$dir/report.md" | cut -d' ' -f1)
+            agents=$(jq -c \
+              --arg agent "$agent" --arg enabled "$enabled" --arg result "${result:-skipped}" \
+              --arg owner "$owner" --arg url "$url" --arg reportSha "$report_sha" \
+              --argjson summary "$summary" --argjson provenance "$provenance" \
+              '. + [{agent: $agent, label: ("agent: " + $agent), owner: $owner,
+                     dispatched: ($enabled == "true"), jobResult: $result,
+                     status: $summary.status, critical: $summary.critical, high: $summary.high,
+                     medium: ($summary.medium // 0), low: ($summary.low // 0), headline: $summary.headline,
+                     reportSha256: $reportSha, evidenceArtifactUrl: $url, provenance: $provenance}]' <<< "$agents")
+          done
+
+          critical_security=$(jq -r '.[] | select(.agent == "security") | .critical' <<< "$agents")
+          security_owner=$(jq -r '.[] | select(.agent == "security") | .owner' <<< "$agents")
+          if [ "$agents_ok" != "true" ]; then
+            gate=incomplete
+            rationale="At least one dispatched agent did not produce a validated summary, so the review is incomplete."
+            next_owner="${failed_owners# }"
+            if [ "$critical_security" != "0" ]; then
+              rationale="$rationale The security agent also reported $critical_security critical finding(s)."
+              next_owner="$next_owner, @$security_owner"
+            fi
+          elif [ "$critical_security" != "0" ]; then
+            gate=blocked
+            rationale="The security agent reported $critical_security critical finding(s); merge is blocked until they are fixed or formally risk-accepted."
+            next_owner="@$security_owner"
+          else
+            gate=pass
+            rationale="All dispatched agents completed and no critical security findings were reported."
+            if [ -n "$PR_AUTHOR" ]; then next_owner="@$PR_AUTHOR (address findings) and a human reviewer (approve)"; else next_owner="@$FALLBACK_OWNER (review agent audit PRs)"; fi
+          fi
+
+          # Evidence: the complete, machine-readable record of this orchestration.
+          jq -n \
+            --slurpfile plan evidence/plan.json \
+            --argjson agents "$agents" \
+            --arg gate "$gate" --arg rationale "$rationale" --arg nextOwner "$next_owner" \
+            --argjson critical "$critical_security" \
+            --arg pr "$PR_NUMBER" \
+            '{schema: "tailspin.agent-orchestration/v1",
+              orchestration: {repository: env.GITHUB_REPOSITORY, workflow: env.GITHUB_WORKFLOW, workflowRef: env.GITHUB_WORKFLOW_REF,
+                              event: env.GITHUB_EVENT_NAME, actor: env.GITHUB_TRIGGERING_ACTOR,
+                              runId: env.GITHUB_RUN_ID, runAttempt: env.GITHUB_RUN_ATTEMPT, runUrl: env.RUN_URL,
+                              pullRequest: (if $pr == "" then null else ($pr|tonumber) end),
+                              mode: env.MODE, baseSha: env.BASE_SHA, headSha: env.HEAD_SHA,
+                              completedAt: (now | todate)},
+              plan: $plan[0],
+              agents: $agents,
+              decision: {gate: $gate, criticalSecurityFindings: $critical, rationale: $rationale, nextOwner: $nextOwner}}' \
+            > evidence/orchestration.json
+
+          {
+            echo "gate=$gate"
+            echo "agents-ok=$agents_ok"
+            echo "critical-security=$critical_security"
+            echo "next-owner=$next_owner"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload orchestration evidence
+        id: evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-orchestration-evidence
+          path: evidence/
+          retention-days: ${{ env.EVIDENCE_RETENTION_DAYS }}
+          if-no-files-found: error
+
+      - name: Render decision and handoff record
+        env:
+          EVIDENCE_URL: ${{ steps.evidence.outputs.artifact-url }}
+        run: |
+          set -euo pipefail
+          e=evidence/orchestration.json
+          gate=$(jq -r '.decision.gate' "$e")
+          case "$gate" in
+            pass) decision="✅ Merge gate passed" ;;
+            blocked) decision="⛔ Merge blocked by critical security findings" ;;
+            *) decision="⚠️ Review incomplete — an agent run failed" ;;
+          esac
+          if [ "$MODE" = "pr" ]; then
+            objective="Independent security and architecture review of PR #$PR_NUMBER (\`${BASE_SHA:0:7}..${HEAD_SHA:0:7}\`) before merge."
+          else
+            objective="Full-repository security and architecture audit of \`${HEAD_SHA:0:7}\`."
+          fi
           {
             echo "<!-- agent-review-orchestrator -->"
-            echo "## 🤖 Agent review orchestration"
+            echo "## 🤖 [agent: orchestrator] Review handoff"
             echo ""
-            echo "| Agent | Status | Critical | High | Medium | Low | Summary |"
-            echo "|---|---|---|---|---|---|---|"
+            echo "### Objective"
+            echo "$objective"
+            echo ""
+            echo "### Plan"
+            jq -r '.plan.routing | to_entries[] | "\(.key + 1). **\(.value.agent)** agent — \(if .value.dispatched then "dispatched" else "skipped" end): \(.value.reason)."' "$e"
+            echo "3. Each agent runs in its own isolated, read-only workflow; results fan in through validated artifacts."
+            echo "4. The orchestrator gates the merge on critical security findings."
+            echo ""
+            echo "### Evidence"
+            echo "- Orchestration run: $RUN_URL"
+            echo "- Orchestration evidence (plan, results, decision): [agent-orchestration-evidence]($EVIDENCE_URL)"
+            jq -r '.agents[] | select(.dispatched) | "- `\(.label)` evidence (report, provenance, prompt, tool policy, log): \(if .evidenceArtifactUrl != "" then "[agent-\(.agent)-review](\(.evidenceArtifactUrl))" else "_not uploaded_" end)"' "$e"
+            echo ""
+            echo "| Agent | Owner | Status | Critical | High | Medium | Low | Summary |"
+            echo "|---|---|---|---|---|---|---|---|"
+            jq -r '.agents[] | "| `\(.label)` | @\(.owner) | \(.status) | \(.critical) | \(.high) | \(.medium) | \(.low) | \(.headline | gsub("\\|"; "/")) |"' "$e"
+            echo ""
+            echo "### Decisions and handoffs"
+            echo "- **Decision:** $decision"
+            echo "- **Rationale:** $(jq -r '.decision.rationale' "$e")"
+            echo "- **Next owner:** $(jq -r '.decision.nextOwner' "$e")"
+            echo ""
+            echo "### Risks and rollback"
+            echo "- Findings are AI-generated and advisory; a human reviewer must confirm them before acting."
+            echo "- Agents ran read-only and changed nothing in this repository, so there is nothing to roll back from the review itself."
+            echo "- To dispute a finding, record the rationale in this PR and re-run the orchestration; to accept a critical risk, the security owner must approve explicitly."
+            echo "- Escalation: if agent runs keep failing, inspect \`agent.log\` in the evidence artifact and contact the agent owner listed above."
           } > comment.md
-
-          agents_ok=true
-          for check in \
-            "security:${{ needs.plan.outputs.run-security }}:${{ needs.security-review.result }}" \
-            "architecture:${{ needs.plan.outputs.run-architecture }}:${{ needs.architecture-review.result }}"; do
-            IFS=: read -r agent enabled result <<< "$check"
-            [ "$enabled" = "true" ] || continue
-            if [ "$result" != "success" ] || ! jq -e '.status == "pass" or .status == "warn" or .status == "fail"' "agent-results/agent-$agent-review/summary.json" >/dev/null 2>&1; then
-              echo "::error::$agent review failed or has no usable summary (see agent.log in the agent-$agent-review artifact)."
-              agents_ok=false
-            fi
-          done
-          critical_security=0
-          for dir in agent-results/*/; do
-            [ -f "$dir/summary.json" ] || continue
-            jq -r '"| \(.agent) | \(.status) | \(.critical) | \(.high) | \(.medium // 0) | \(.low // 0) | \(.headline | gsub("\\|"; "/")) |"' "$dir/summary.json" >> comment.md
-            if [ "$(basename "$dir")" = "agent-security-review" ]; then
-              critical_security=$(jq -r '.critical' "$dir/summary.json")
-            fi
-          done
 
           for dir in agent-results/*/; do
             [ -f "$dir/report.md" ] || continue
@@ -196,13 +388,7 @@ jobs:
               echo "</details>"
             } >> comment.md
           done
-
-          echo ""  >> comment.md
-          echo "_Full reports, agent logs and structured summaries are attached to [this workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})._" >> comment.md
-          echo "critical-security=$critical_security" >> "$GITHUB_OUTPUT"
           cat comment.md >> "$GITHUB_STEP_SUMMARY"
-          # Fail only after the results table is in the job summary, so the failure is diagnosable.
-          [ "$agents_ok" = "true" ] || exit 1
 
       - name: Upsert PR comment (controlled output)
         if: github.event_name == 'pull_request'
@@ -222,16 +408,53 @@ jobs:
               await github.rest.issues.createComment({ owner, repo, issue_number, body });
             }
 
-      - name: Merge gate on critical security findings
-        if: steps.merge.outputs.critical-security != '0'
+      - name: Apply attribution labels
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const evidence = JSON.parse(fs.readFileSync('evidence/orchestration.json', 'utf8'));
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            const palette = { 'agent: security': 'b60205', 'agent: architecture': '1d76db', 'agent: needs-human': 'fbca04' };
+            const ensure = async (name) => {
+              try {
+                await github.rest.issues.getLabel({ owner, repo, name });
+              } catch (e) {
+                if (e.status !== 404) throw e;
+                await github.rest.issues.createLabel({ owner, repo, name, color: palette[name], description: 'Agent attribution (agent-review-orchestrator)' });
+              }
+            };
+            try {
+              const labels = evidence.agents.filter(a => a.dispatched).map(a => a.label);
+              const escalate = evidence.decision.gate !== 'pass';
+              if (escalate) labels.push('agent: needs-human');
+              for (const name of labels) await ensure(name);
+              if (labels.length) await github.rest.issues.addLabels({ owner, repo, issue_number, labels });
+              if (!escalate) {
+                await github.rest.issues.removeLabel({ owner, repo, issue_number, name: 'agent: needs-human' }).catch(() => {});
+              }
+            } catch (e) {
+              core.warning(`Could not apply attribution labels: ${e.message}`);
+            }
+
+      - name: Fail when an agent run is incomplete
+        if: steps.decide.outputs.agents-ok != 'true'
         run: |
-          echo "::error title=Critical security findings::The security agent reported ${{ steps.merge.outputs.critical-security }} critical finding(s)."
+          echo "::error title=Agent review incomplete::Next owner: ${{ steps.decide.outputs.next-owner }}. Evidence is attached to this run."
+          exit 1
+
+      - name: Merge gate on critical security findings
+        if: steps.decide.outputs.critical-security != '0'
+        run: |
+          echo "::error title=Critical security findings::The security agent reported ${{ steps.decide.outputs.critical-security }} critical finding(s). Next owner: ${{ steps.decide.outputs.next-owner }}."
           exit 1
 
   # ---- Branch isolation: each agent's audit report lands on its own agent/<role>/<ticket> branch ----
   open-agent-prs:
     name: Open ${{ matrix.agent }} agent PR
-    needs: [plan, publish]
+    needs: [plan, security-review, architecture-review, publish]
     if: ${{ !cancelled() && needs.plan.outputs.mode == 'audit' && inputs.open-prs }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -245,9 +468,15 @@ jobs:
           - agent: security
             artifact: agent-security-review
             target: docs/code-review
+            label-color: b60205
+            owner: ${{ needs.security-review.outputs.owner }}
+            evidence-url: ${{ needs.security-review.outputs.artifact-url }}
           - agent: architecture
             artifact: agent-architecture-review
             target: docs/architecture/reviews
+            label-color: 1d76db
+            owner: ${{ needs.architecture-review.outputs.owner }}
+            evidence-url: ${{ needs.architecture-review.outputs.artifact-url }}
     # Per-agent branch lock: two audits never push to the same agent branch concurrently.
     concurrency:
       group: agent-branch-${{ matrix.agent }}
@@ -271,43 +500,82 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           AGENT: ${{ matrix.agent }}
+          LABEL: "agent: ${{ matrix.agent }}"
+          LABEL_COLOR: ${{ matrix.label-color }}
+          OWNER: ${{ matrix.owner || github.repository_owner }}
+          EVIDENCE_URL: ${{ matrix.evidence-url }}
           TARGET_DIR: ${{ matrix.target }}
           BASE_BRANCH: ${{ github.event.repository.default_branch }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GATE: ${{ needs.publish.result }}
         run: |
           set -euo pipefail
-          status=$(jq -r '.status' agent-result/summary.json)
+          summary=agent-result/summary.json
+          provenance=agent-result/provenance.json
+          status=$(jq -r '.status' "$summary")
           if [ "$status" = "error" ]; then
             echo "::warning::$AGENT agent produced no usable report; skipping PR."
             exit 0
           fi
+          counts=$(jq -r '"critical \(.critical), high \(.high), medium \(.medium // 0), low \(.low // 0)"' "$summary")
+          headline=$(jq -r '.headline' "$summary")
+          model=$(jq -r '.agent.model // "unknown"' "$provenance" 2>/dev/null || echo unknown)
+          head_sha=$(jq -r '.subject.headSha // ""' "$provenance" 2>/dev/null || echo "")
 
           date=$(date -u +%Y-%m-%d)
           mkdir -p "$TARGET_DIR"
           dest="$TARGET_DIR/$date-$AGENT-agent-audit.md"
           cp agent-result/report.md "$dest"
+          # Durable provenance footer travels with the committed report.
+          {
+            echo ""
+            echo "---"
+            echo "_Generated by the \`$LABEL\` agent (model \`$model\`) on commit \`$head_sha\` in [run $GITHUB_RUN_ID]($RUN_URL). Owner: @$OWNER._"
+          } >> "$dest"
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch -c "$AGENT_BRANCH"
           git add "$dest"
-          git commit -m "docs($AGENT): agent audit report $date" -m "Generated by the $AGENT review agent in $RUN_URL."
+          git commit -m "docs($AGENT): agent audit report $date" -m "Generated by the $AGENT review agent in $RUN_URL." -m "Agent-Owner: $OWNER"
           git push origin "$AGENT_BRANCH"
 
           body_file=$(mktemp)
           cat > "$body_file" <<EOF
-          Automated **$AGENT** agent audit report.
+          ## Objective
+          Record the **$AGENT** agent's full-repository audit of \`${head_sha:0:7}\` so findings can be reviewed and turned into work items.
 
-          - Status: \`$status\`
-          - Run: $RUN_URL
+          ## Plan
+          1. The orchestrator dispatched the $AGENT agent in an isolated, read-only workflow.
+          2. The agent wrote \`report.md\` and a validated \`summary.json\` to an evidence artifact.
+          3. This PR adds only that report under \`$TARGET_DIR\` from the dedicated \`$AGENT_BRANCH\` branch.
 
-          This PR only adds a report under \`$TARGET_DIR\`; a human reviewer must approve before merge.
+          ## Evidence
+          - CI run: $RUN_URL
+          - Agent evidence artifact (report, provenance, prompt, tool policy, log, checksums): ${EVIDENCE_URL:-see run artifacts}
+          - Result: \`$status\` — $counts
+          - Headline: $headline
+
+          ## Decisions and handoffs
+          - Decision: propose the report for human review; no code was changed.
+          - Rationale: agent output is advisory and must be validated by the accountable owner.
+          - Orchestrator gate job result: \`$GATE\`
+          - Next owner: @$OWNER — triage findings, open follow-up issues, then approve or close this PR.
+
+          ## Risks and rollback
+          - Risk: findings may contain false positives; verify each against the referenced file and line.
+          - Rollback: this PR adds a single Markdown file; close the PR or revert the commit to undo.
           EOF
-          gh pr create \
+
+          gh label create "$LABEL" --color "$LABEL_COLOR" --description "Agent attribution (agent-review-orchestrator)" --force \
+            || echo "::warning::Could not create label $LABEL."
+          pr_url=$(gh pr create \
             --base "$BASE_BRANCH" \
             --head "$AGENT_BRANCH" \
-            --title "[agent/$AGENT] Audit report $date" \
-            --body-file "$body_file"
+            --title "[agent: $AGENT] Audit report $date" \
+            --body-file "$body_file")
+          gh pr edit "$pr_url" --add-label "$LABEL" || echo "::warning::Could not label $pr_url."
+          echo "Opened $pr_url" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Notify on failure
         if: failure()

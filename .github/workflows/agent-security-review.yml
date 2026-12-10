@@ -1,4 +1,6 @@
 name: "Agent: Security Review"
+# Attributable run title: which agent, which scope, who triggered it.
+run-name: "[agent: security] ${{ inputs.mode || 'audit' }} review by @${{ github.triggering_actor }}"
 
 # Dedicated, isolated workflow for the "SE: Security Reviewer" agent.
 # - Called by agent-review-orchestrator.yml (fan-out) or run manually.
@@ -24,6 +26,16 @@ on:
     secrets:
       COPILOT_GITHUB_TOKEN:
         required: true
+    outputs:
+      status:
+        description: Validated agent status (pass, warn, fail or error).
+        value: ${{ jobs.security-review.outputs.status }}
+      artifact-url:
+        description: Download URL of the agent evidence artifact.
+        value: ${{ jobs.security-review.outputs.artifact-url }}
+      owner:
+        description: Accountable owner of this agent's output.
+        value: ${{ jobs.security-review.outputs.owner }}
   workflow_dispatch:
     inputs:
       mode:
@@ -52,6 +64,12 @@ jobs:
       HEAD_SHA: ${{ inputs.head-sha || github.sha }}
       BASE_SHA: ${{ inputs.base-sha }}
       REVIEW_MODE: ${{ inputs.mode || 'audit' }}
+      # Accountable human/team for this agent (repository variable, defaults to the repo owner).
+      AGENT_OWNER: ${{ vars.SECURITY_AGENT_OWNER || github.repository_owner }}
+    outputs:
+      status: ${{ steps.agent.outputs.status }}
+      artifact-url: ${{ steps.agent.outputs.artifact-url }}
+      owner: ${{ env.AGENT_OWNER }}
     steps:
       - name: Checkout (read-only, no persisted credentials)
         uses: actions/checkout@v4
@@ -72,8 +90,13 @@ jobs:
           fi
 
       - name: Run security reviewer (isolated)
+        id: agent
         uses: ./.github/actions/run-review-agent
         with:
+          owner: ${{ env.AGENT_OWNER }}
+          mode: ${{ env.REVIEW_MODE }}
+          base-sha: ${{ env.BASE_SHA }}
+          head-sha: ${{ env.HEAD_SHA }}
           agent: se-security-reviewer
           artifact-name: agent-security-review
           copilot-token: ${{ secrets.COPILOT_GITHUB_TOKEN }}

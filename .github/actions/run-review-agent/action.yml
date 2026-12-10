@@ -2,7 +2,8 @@ name: Run review agent (isolated)
 description: >
   Runs a custom Copilot agent from .github/agents in a sandboxed, read-only mode.
   The agent may only read the checkout and write to its own output directory.
-  It produces a structured report (report.md + summary.json) that is uploaded as an
+  It produces a structured report (report.md + summary.json) plus attributable evidence
+  (provenance.json, prompt.md, tool-policy.json, agent.log, SHA256SUMS) that is uploaded as an
   artifact; it never writes to the repository, PRs, or issues itself.
 
 inputs:
@@ -30,6 +31,35 @@ inputs:
     description: Optional model override for the agent.
     required: false
     default: ""
+  owner:
+    description: Accountable human owner or team for this agent's output (used for attribution and escalation).
+    required: true
+  mode:
+    description: "Review scope recorded in provenance: pr or audit."
+    required: false
+    default: audit
+  base-sha:
+    description: Base commit of the reviewed change (empty for a full-repository audit).
+    required: false
+    default: ""
+  head-sha:
+    description: Commit that was reviewed.
+    required: true
+  retention-days:
+    description: Days to keep the evidence artifact.
+    required: false
+    default: "30"
+
+outputs:
+  status:
+    description: Validated agent status (pass, warn, fail or error).
+    value: ${{ steps.validate.outputs.status }}
+  artifact-id:
+    description: ID of the uploaded evidence artifact.
+    value: ${{ steps.upload.outputs.artifact-id }}
+  artifact-url:
+    description: Direct download URL of the uploaded evidence artifact.
+    value: ${{ steps.upload.outputs.artifact-url }}
 
 runs:
   using: composite
@@ -52,6 +82,7 @@ runs:
         out="$RUNNER_TEMP/agent-output"
         mkdir -p "$out"
         echo "AGENT_OUTPUT_DIR=$out" >> "$GITHUB_ENV"
+        echo "AGENT_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
         # Pre-create the output files: some models only receive an edit tool that cannot create
         # new files. Unchanged placeholders are rejected by the validation step.
         echo "REPLACE_THIS_LINE_WITH_THE_FULL_MARKDOWN_REPORT" > "$out/report.md"
@@ -71,31 +102,36 @@ runs:
       run: |
         set -euo pipefail
 
+        allow_tools=(
+          # Writes are allowed ONLY inside the agent's own output directory.
+          "write($AGENT_OUTPUT_DIR/**)"
+          # Read-only git inspection of the change under review.
+          "shell(git diff)"
+          "shell(git log)"
+          "shell(git show)"
+        )
+        # Explicit denials win over any allow rule.
+        deny_tools=(
+          "shell(git push)"
+          "shell(git commit)"
+          "shell(git checkout)"
+          "shell(gh)"
+          "shell(curl)"
+          "shell(wget)"
+          "shell(npm)"
+          "shell(pip)"
+        )
         args=(
           --agent "$AGENT_NAME"
           --no-ask-user
           --silent
           --disable-builtin-mcps
           --add-dir "$AGENT_OUTPUT_DIR"
-          # Writes are allowed ONLY inside the agent's own output directory.
-          --allow-tool "write($AGENT_OUTPUT_DIR/**)"
-          # Read-only git inspection of the change under review.
-          --allow-tool "shell(git diff)"
-          --allow-tool "shell(git log)"
-          --allow-tool "shell(git show)"
-          # Explicit denials win over any allow rule.
-          --deny-tool "shell(git push)"
-          --deny-tool "shell(git commit)"
-          --deny-tool "shell(git checkout)"
-          --deny-tool "shell(gh)"
-          --deny-tool "shell(curl)"
-          --deny-tool "shell(wget)"
-          --deny-tool "shell(npm)"
-          --deny-tool "shell(pip)"
         )
-        for url in $ALLOWED_URLS; do
-          args+=(--allow-url "$url")
-        done
+        for tool in "${allow_tools[@]}"; do args+=(--allow-tool "$tool"); done
+        for tool in "${deny_tools[@]}"; do args+=(--deny-tool "$tool"); done
+        read -r -a allowed_urls <<< "$ALLOWED_URLS"
+        for url in "${allowed_urls[@]}"; do args+=(--allow-url "$url"); done
         if [ -n "$AGENT_MODEL" ]; then
           args+=(--model "$AGENT_MODEL")
         fi
@@ -112,9 +148,27 @@ runs:
           {\"agent\": \"$AGENT_NAME\", \"status\": \"pass|warn|fail\", \"critical\": 0, \"high\": 0, \"medium\": 0, \"low\": 0, \"headline\": \"one sentence\"}
         - Use status fail only when at least one critical finding exists; warn for high/medium; pass otherwise."
 
-        copilot -p "$full_prompt" "${args[@]}" 2>&1 | tee "$AGENT_OUTPUT_DIR/agent.log" || echo "::warning::Agent $AGENT_NAME exited with a non-zero status."
+        # Evidence: the exact prompt and tool policy the agent ran with.
+        printf '%s\n' "$full_prompt" > "$AGENT_OUTPUT_DIR/prompt.md"
+        jq -n \
+          --arg allow "$(printf '%s\n' "${allow_tools[@]}")" \
+          --arg deny "$(printf '%s\n' "${deny_tools[@]}")" \
+          --arg urls "$ALLOWED_URLS" \
+          '{allowTools: ($allow|split("\n")|map(select(length>0))),
+            denyTools: ($deny|split("\n")|map(select(length>0))),
+            allowedUrls: ($urls|split(" ")|map(select(length>0))),
+            builtinMcpServers: "disabled",
+            interactiveInput: "disabled"}' > "$AGENT_OUTPUT_DIR/tool-policy.json"
+
+        set +e
+        copilot -p "$full_prompt" "${args[@]}" 2>&1 | tee "$AGENT_OUTPUT_DIR/agent.log"
+        exit_code=${PIPESTATUS[0]}
+        set -e
+        echo "AGENT_EXIT_CODE=$exit_code" >> "$GITHUB_ENV"
+        [ "$exit_code" -eq 0 ] || echo "::warning::Agent $AGENT_NAME exited with status $exit_code."
 
     - name: Validate structured output
+      id: validate
       shell: bash
       env:
         AGENT_NAME: ${{ inputs.agent }}
@@ -130,13 +184,85 @@ runs:
         if [ ! -s "$AGENT_OUTPUT_DIR/report.md" ] || grep -qx "REPLACE_THIS_LINE_WITH_THE_FULL_MARKDOWN_REPORT" "$AGENT_OUTPUT_DIR/report.md"; then
           echo "_No report produced by $AGENT_NAME._" > "$AGENT_OUTPUT_DIR/report.md"
         fi
-        echo "### $AGENT_NAME" >> "$GITHUB_STEP_SUMMARY"
-        jq -r '"Status: **\(.status)** — critical \(.critical), high \(.high), medium \(.medium // 0), low \(.low // 0)\n\n\(.headline)"' "$summary" >> "$GITHUB_STEP_SUMMARY"
+        echo "status=$(jq -r '.status' "$summary")" >> "$GITHUB_OUTPUT"
 
-    - name: Upload agent report artifact
+    - name: Record provenance and evidence checksums
+      shell: bash
+      env:
+        AGENT_NAME: ${{ inputs.agent }}
+        AGENT_OWNER: ${{ inputs.owner }}
+        AGENT_MODEL: ${{ inputs.model }}
+        CLI_VERSION: ${{ inputs.copilot-cli-version }}
+        REVIEW_MODE: ${{ inputs.mode }}
+        REVIEW_BASE_SHA: ${{ inputs.base-sha }}
+        REVIEW_HEAD_SHA: ${{ inputs.head-sha }}
+        ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+      run: |
+        set -euo pipefail
+        out="$AGENT_OUTPUT_DIR"
+        definition=".github/agents/$AGENT_NAME.agent.md"
+        definition_sha=""
+        declared_model=""
+        if [ -f "$definition" ]; then
+          definition_sha=$(sha256sum "$definition" | cut -d' ' -f1)
+          declared_model=$(sed -n 's/^model:[[:space:]]*//p' "$definition" | head -1 | tr -d "\"'")
+        fi
+        finished_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+        duration=$(( $(date -u -d "$finished_at" +%s) - $(date -u -d "$AGENT_STARTED_AT" +%s) ))
+
+        # Who/what/when/with-which-inputs for this agent run (attribution for audits).
+        jq -n \
+          --arg agent "$AGENT_NAME" \
+          --arg owner "$AGENT_OWNER" \
+          --arg definition "$definition" \
+          --arg definitionSha "$definition_sha" \
+          --arg model "${AGENT_MODEL:-$declared_model}" \
+          --arg cli "$CLI_VERSION" \
+          --arg mode "$REVIEW_MODE" \
+          --arg base "$REVIEW_BASE_SHA" \
+          --arg head "$REVIEW_HEAD_SHA" \
+          --arg artifact "$ARTIFACT_NAME" \
+          --arg started "$AGENT_STARTED_AT" \
+          --arg finished "$finished_at" \
+          --argjson duration "$duration" \
+          --argjson exitCode "${AGENT_EXIT_CODE:-1}" \
+          --arg promptSha "$(sha256sum "$out/prompt.md" 2>/dev/null | cut -d' ' -f1)" \
+          --arg runUrl "$RUN_URL" \
+          --slurpfile summary "$out/summary.json" \
+          '{schema: "tailspin.agent-evidence/v1",
+            agent: {name: $agent, owner: $owner, definition: $definition, definitionSha256: $definitionSha,
+                    model: $model, copilotCliVersion: $cli},
+            subject: {repository: env.GITHUB_REPOSITORY, mode: $mode, baseSha: $base, headSha: $head},
+            execution: {workflow: env.GITHUB_WORKFLOW, workflowRef: env.GITHUB_WORKFLOW_REF, job: env.GITHUB_JOB,
+                        event: env.GITHUB_EVENT_NAME, ref: env.GITHUB_REF,
+                        runId: env.GITHUB_RUN_ID, runAttempt: env.GITHUB_RUN_ATTEMPT, runUrl: $runUrl,
+                        actor: env.GITHUB_ACTOR, triggeringActor: env.GITHUB_TRIGGERING_ACTOR,
+                        startedAt: $started, finishedAt: $finished, durationSeconds: $duration, exitCode: $exitCode},
+            inputs: {promptSha256: $promptSha, toolPolicy: "tool-policy.json"},
+            result: $summary[0],
+            artifact: $artifact}' > "$out/provenance.json"
+
+        (cd "$out" && sha256sum -- *.md *.json *.log > SHA256SUMS)
+
+        {
+          echo ""
+          echo "Owner: \`$AGENT_OWNER\` · model: \`${AGENT_MODEL:-$declared_model}\` · CLI \`$CLI_VERSION\` · exit code \`${AGENT_EXIT_CODE:-1}\` · ${duration}s"
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Upload agent evidence artifact
+      id: upload
       uses: actions/upload-artifact@v4
       with:
         name: ${{ inputs.artifact-name }}
         path: ${{ env.AGENT_OUTPUT_DIR }}
-        retention-days: 14
+        retention-days: ${{ inputs.retention-days }}
         if-no-files-found: error
+
+    - name: Link evidence artifact
+      shell: bash
+      env:
+        ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+        ARTIFACT_NAME: ${{ inputs.artifact-name }}
+      run: |
+        echo "Evidence artifact: [$ARTIFACT_NAME]($ARTIFACT_URL)" >> "$GITHUB_STEP_SUMMARY"

@@ -1,6 +1,6 @@
 # Agent Orchestration and Execution Isolation
 
-This repository runs two custom Copilot agents in GitHub Actions — **SE: Security Reviewer** (`.github/agents/se-security-reviewer.agent.md`) and **SE: System Architecture Reviewer** (`.github/agents/se-system-architecture-reviewer.agent.md`) — following the Microsoft Learn guidance on [orchestrating agents with GitHub workflows](https://learn.microsoft.com/training/modules/multi-agent-systems-orchestration/3-agent-orchestration-github-workflows) and [isolating execution](https://learn.microsoft.com/training/modules/multi-agent-systems-orchestration/4-execution-isolation-permissions-concurrency).
+This repository runs two custom Copilot agents in GitHub Actions — **SE: Security Reviewer** (`.github/agents/se-security-reviewer.agent.md`) and **SE: System Architecture Reviewer** (`.github/agents/se-system-architecture-reviewer.agent.md`) — following the Microsoft Learn guidance on [orchestrating agents with GitHub workflows](https://learn.microsoft.com/training/modules/multi-agent-systems-orchestration/3-agent-orchestration-github-workflows) [isolating execution](https://learn.microsoft.com/training/modules/multi-agent-systems-orchestration/4-execution-isolation-permissions-concurrency), and [making the system observable](https://learn.microsoft.com/training/modules/multi-agent-systems-orchestration/6-system-observability-evidence-workflows).
 
 ## Flow
 
@@ -21,7 +21,9 @@ flowchart LR
 | `.github/workflows/agent-review-orchestrator.yml` | Plans, fans out to both agents, fans in, gates, opens agent PRs |
 | `.github/workflows/agent-security-review.yml` | Dedicated, read-only security agent workflow |
 | `.github/workflows/agent-architecture-review.yml` | Dedicated, read-only architecture agent workflow |
-| `.github/actions/run-review-agent/action.yml` | Shared sandbox: pinned Copilot CLI, tool allow/deny list, output contract |
+| `.github/actions/run-review-agent/action.yml` | Shared sandbox: pinned Copilot CLI, tool allow/deny list, output contract, provenance |
+| `.github/pull_request_template.md` | Standard handoff structure for human and agent PRs |
+| `scripts/download-agent-evidence.sh` | Downloads, verifies and summarizes a run's evidence for post-hoc analysis |
 
 ## How each isolation practice is applied
 
@@ -36,11 +38,56 @@ flowchart LR
 | **Scope boundaries** | `plan` routes by path: the security agent runs for app code, containers, manifests, IaC and pipelines; the architecture agent only for structural changes (`k8s/`, `infra/`, `server/app.py`, `server/models/`, `server/utils/`, `client/src/middleware.ts`, Dockerfiles). |
 | **Untrusted input** | Fork and draft PRs are skipped. Prompts instruct agents to treat repository content as data, not instructions. |
 
+## Observability: attribution, evidence, and handoffs
+
+Goal: every meaningful step leaves a durable trace in GitHub — a PR that describes intent, workflow runs that produce evidence, artifacts and logs that explain outcomes, and clear attribution.
+
+### Attribution and naming
+
+| Convention | Value |
+|---|---|
+| Run titles (`run-name`) | `[agent: orchestrator] PR #<n> review by @<actor>`, `[agent: security] <mode> review by @<actor>`, `[agent: architecture] …` |
+| PR titles | `[agent: <role>] <summary>`, e.g. `[agent: security] Audit report 2026-12-10` |
+| Labels | `agent: security`, `agent: architecture` (dispatched agents), `agent: needs-human` (gate blocked or incomplete) — created automatically |
+| Owners | Repository variables `SECURITY_AGENT_OWNER` and `ARCHITECTURE_AGENT_OWNER` (user or team; default: repository owner). Recorded in provenance, PR comments, agent PRs and `Agent-Owner:` commit trailers. |
+
+### Evidence artifacts
+
+| Artifact | Retention | Contents |
+|---|---|---|
+| `agent-orchestration-plan` | 90 days | `plan.json` — event, actor, SHAs, changed files, and why each agent was or wasn't dispatched |
+| `agent-security-review`, `agent-architecture-review` | 30 days | `report.md`, `summary.json`, `provenance.json` (agent, owner, model, agent-definition SHA-256, CLI version, SHAs, run/attempt, actor, timing, exit code), `prompt.md`, `tool-policy.json`, `agent.log`, `SHA256SUMS` |
+| `agent-orchestration-evidence` | 90 days | `plan.json` + `orchestration.json` — per-agent results and links, and the gate decision with rationale and next owner |
+
+The job summary of every run shows the plan, each agent's result and owner, and direct artifact links.
+
+### Post-hoc analysis
+
+```bash
+# Latest executed run, or pass a run ID; verifies SHA256SUMS and prints the decision table
+scripts/download-agent-evidence.sh [RUN_ID] --repo sombaner/tailspin-toystore
+```
+
+Or open the run in the **Actions** tab → **Artifacts** at the bottom of the run summary → download.
+
+If an artifact is unexpectedly missing, search the organization audit log for `action:artifact.destroy` (who deleted it, when, which repository). The script does this with `--audit-org <org>`; this requires GitHub Enterprise Cloud and a token with `read:audit_log`.
+
+### Decisions and handoffs in PRs
+
+The orchestrator's PR comment and each audit PR use the same structure as `.github/pull_request_template.md`: **Objective**, **Plan**, **Evidence**, **Decisions and handoffs** (decision, rationale, next owner), and **Risks and rollback**. The gate decision is one of:
+
+| Gate | Meaning | Next owner |
+|---|---|---|
+| `pass` | All dispatched agents produced valid output; no critical security findings | PR author + human reviewer |
+| `blocked` | Security agent reported critical findings; the check fails | Security agent owner |
+| `incomplete` | An agent run failed or produced no valid summary; the check fails | Owner of the failed agent |
+
 ## Setup
 
 1. Create a fine-grained personal access token with the **Copilot Requests** permission and add it as the repository secret `COPILOT_GITHUB_TOKEN`. Without it, the orchestrator skips agents with a notice.
 2. For audit-mode PRs, enable **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**.
 3. Optionally make the **Publish results and gate** check required in branch protection so critical security findings block merges.
+4. Optionally set the repository variables `SECURITY_AGENT_OWNER` and `ARCHITECTURE_AGENT_OWNER` (for example `org/security-team`) for attribution and escalation.
 
 ## Running
 

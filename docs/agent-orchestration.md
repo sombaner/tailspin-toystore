@@ -12,8 +12,8 @@ flowchart LR
   S -->|artifact| F[publish - fan-in<br/>pull-requests: write]
   A -->|artifact| F
   F -->|critical security finding| G[(fail merge check)]
-  F -->|audit mode| B1[agent/security/audit-RUN_ID PR]
-  F -->|audit mode| B2[agent/architecture/audit-RUN_ID PR]
+  F -->|audit mode| B1[security-review issue +<br/>agent/security/audit-RUN_ID PR]
+  F -->|audit mode| B2[architecture-review issue +<br/>agent/architecture/audit-RUN_ID PR]
 ```
 
 | File | Role |
@@ -30,7 +30,7 @@ flowchart LR
 | Practice | Implementation |
 |---|---|
 | **Workflow isolation** | Each agent has its own workflow file with its own triggers, permissions, network allow-list, and failure notification. |
-| **Permission isolation** | Workflow default is `permissions: {}`. Agent jobs get `contents: read` only, with `persist-credentials: false`. Only the fan-in `publish` job gets `pull-requests: write`; only `open-agent-prs` gets `contents: write`. |
+| **Permission isolation** | Workflow default is `permissions: {}`. Agent jobs get `contents: read` only, with `persist-credentials: false`. Only the fan-in `publish` job gets `pull-requests: write`; only `open-agent-prs` (audit mode) gets `contents: write` and `issues: write` to open review issues and report PRs. |
 | **Tool isolation** | Copilot CLI runs with `--allow-tool write(<own output dir>/**)`, read-only `git diff/log/show`, and explicit `--deny-tool` for `git push/commit/checkout`, `gh`, `curl`, `wget`, `npm`, `pip`. Built-in MCP servers are disabled. The security agent has no URL access; the architecture agent may only fetch `https://learn.microsoft.com`. |
 | **Branch isolation** | In audit mode each agent's report is committed to its own `agent/<role>/audit-<run_id>` branch and proposed as a separate PR that a human must approve. |
 | **Concurrency** | Workflow-level `group: ${{ github.workflow }}-${{ github.ref }}` with `cancel-in-progress: true` cancels superseded runs on the same PR without blocking other workflows. Each agent job uses its own group (`agent-security-review-<ref>`, `agent-architecture-review-<ref>`) so the two agents run in parallel. Publishing (`agent-publish-<ref>`) and agent branches (`agent-branch-<role>`) are serialized, never cancelled mid-write. |
@@ -47,7 +47,9 @@ Goal: every meaningful step leaves a durable trace in GitHub — a PR that descr
 | Convention | Value |
 |---|---|
 | Run titles (`run-name`) | `[agent: orchestrator] PR #<n> review by @<actor>`, `[agent: security] <mode> review by @<actor>`, `[agent: architecture] …` |
-| PR titles | `[agent: <role>] <summary>`, e.g. `[agent: security] Audit report 2026-12-10` |
+| PR titles | `[agent: <role>] <summary>`, e.g. `[agent: security] Audit report 2026-12-10 14:30:05 UTC` |
+| Report files | `<YYYY-MM-DD-HHMMSS>-<agent>-agent-audit.md` (UTC), e.g. `docs/code-review/2026-12-10-143005-security-agent-audit.md`, `docs/architecture/reviews/2026-12-10-143005-architecture-agent-audit.md` |
+| Review issues | One per agent per audit run: `[agent: <role>] <role> review findings <timestamp>`, labelled `agent: <role>`, `security-review` or `architecture-review`, and `severity: <critical\|high\|medium\|low>` (plus `agent: needs-human` when critical). The agent PR references the issue and the issue links back to the PR. |
 | Labels | `agent: security`, `agent: architecture` (dispatched agents), `agent: needs-human` (gate blocked or incomplete) — created automatically |
 | Owners | Repository variables `SECURITY_AGENT_OWNER` and `ARCHITECTURE_AGENT_OWNER` (user or team; default: repository owner). Recorded in provenance, PR comments, agent PRs and `Agent-Owner:` commit trailers. |
 
@@ -92,7 +94,7 @@ The orchestrator's PR comment and each audit PR use the same structure as `.gith
 ## Running
 
 - **Pull requests to `main`**: runs automatically on matching paths and upserts a single PR comment.
-- **Full audit**: `gh workflow run agent-review-orchestrator.yml -f open-prs=true` — opens one PR per agent from its dedicated branch.
+- **Full audit**: `gh workflow run agent-review-orchestrator.yml -f open-prs=true -f open-issues=true` — opens one labelled review issue and one PR per agent (from its dedicated branch). Set either input to `false` to skip issues or PRs.
 - **Single agent**: `gh workflow run agent-security-review.yml` or `gh workflow run agent-architecture-review.yml` (report available as a run artifact).
 
 > PRs created with `GITHUB_TOKEN` do not trigger other workflows; this prevents agent loops by design.

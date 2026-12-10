@@ -1138,7 +1138,7 @@ jobs:
             const fs = require("fs");
             /** @type {typeof import("crypto")} */
             const crypto = require("crypto");
-            const { execSync } = require("child_process");
+            const { execFileSync } = require("child_process");
             async function main() {
               // Environment validation - fail early if required variables are missing
               const workflowId = process.env.GITHUB_AW_WORKFLOW_ID;
@@ -1219,20 +1219,21 @@ jobs:
               console.log('Base branch:', baseBranch);
               // Create a new branch using git CLI
               // Configure git (required for commits)
-              execSync('git config --global user.email "action@github.com"', { stdio: 'inherit' });
-              execSync('git config --global user.name "GitHub Action"', { stdio: 'inherit' });
+              execFileSync('git', ['config', '--global', 'user.email', 'action@github.com'], { stdio: 'inherit' });
+              execFileSync('git', ['config', '--global', 'user.name', 'GitHub Action'], { stdio: 'inherit' });
               // Create and checkout new branch
-              execSync(`git checkout -b ${branchName}`, { stdio: 'inherit' });
+              execFileSync('git', ['checkout', '-b', branchName], { stdio: 'inherit' });
               console.log('Created and checked out branch:', branchName);
               // Apply the patch using git CLI
               console.log('Applying patch...');
               // Apply the patch using git apply
-              execSync('git apply /tmp/aw.patch', { stdio: 'inherit' });
+              execFileSync('git', ['apply', '/tmp/aw.patch'], { stdio: 'inherit' });
               console.log('Patch applied successfully');
               // Commit and push the changes
-              execSync('git add .', { stdio: 'inherit' });
-              execSync(`git commit -m "Add agent output: ${title}"`, { stdio: 'inherit' });
-              execSync(`git push origin ${branchName}`, { stdio: 'inherit' });
+              execFileSync('git', ['add', '.'], { stdio: 'inherit' });
+              // Model-generated title is passed as a single argv entry, never through a shell.
+              execFileSync('git', ['commit', '-m', `Add agent output: ${title}`], { stdio: 'inherit' });
+              execFileSync('git', ['push', 'origin', branchName], { stdio: 'inherit' });
               console.log('Changes committed and pushed');
               // Create the pull request
               const { data: pullRequest } = await github.rest.pulls.create({
